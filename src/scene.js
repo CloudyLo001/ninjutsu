@@ -86,7 +86,9 @@ export class Stage {
     this.canvas = canvas; this.video = video; this.stageEl = stageEl;
     this.flash = 0; this.flashEl = null;
 
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+    // high-performance: on a dual-GPU Mac this is the discrete GPU, which the
+    // tracker and the effects then stop fighting over.
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: 'high-performance' });
     this.renderer.autoClear = false;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 

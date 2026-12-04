@@ -32,16 +32,34 @@ uniform float uSeed;        // 1 = first fill, take the frame wholesale
 uniform float uMaxN;        // samples the running mean saturates at
 uniform float uDisLo;       // relative disagreement that is only sensor noise
 uniform float uDisHi;       // ...and that means "this is not what I thought"
+uniform float uAspect;      // plate w/h, to keep the dilation round
 varying vec2 vUv;
+
+// The mask, grown outward. The segmenter's edge is never exactly on the
+// player: hair, motion blur and a frame or two of lag all sit just outside
+// it. A single tap let that fringe count as background, and because it
+// disagrees violently with the wall behind it, the disagreement rule below
+// did not merely blend it in -- it SNAPPED the plate to it. The result was the
+// player's outline traced into the plate, which is the ghost left standing
+// when they vanish. Nothing within a couple of percent of the frame from the
+// mask is allowed to teach the plate anything.
+float personNear(vec2 muv) {
+  float m = texture2D(uMask, muv).r;
+  for (int i = 0; i < 8; i++) {
+    float t = float(i) * 0.7853982;
+    vec2 d = vec2(cos(t), sin(t) * uAspect);
+    m = max(m, texture2D(uMask, muv + d * 0.010).r);
+    m = max(m, texture2D(uMask, muv + d * 0.022).r);
+  }
+  return m;
+}
 
 void main() {
   vec4 prev = texture2D(uPrev, vUv);          // .rgb the plate, .a = n / uMaxN
   vec3 cur  = texture2D(uVideo, vUv).rgb;
 
   vec2 muv = vec2(vUv.x, mix(vUv.y, 1.0 - vUv.y, uMaskFlipY));
-  // A little dilation on the mask keeps the fringe of hair and motion blur
-  // from being baked into the plate.
-  float person = smoothstep(0.25, 0.55, texture2D(uMask, muv).r);
+  float person = smoothstep(0.12, 0.40, personNear(muv));
   float bg = 1.0 - person;        // belief that this texel really is background
 
   // How wrong is the stored plate here? Measured as a RATIO, not a difference:
@@ -83,6 +101,54 @@ void main() {
   gl_FragColor = vec4(mix(next, cur, uSeed), n / uMaxN);
 }`;
 
+// The fill: what to paint where the plate has never seen the wall.
+//
+// For someone who has stood in one place since the page loaded, that is their
+// whole silhouette, so this is most of what is on screen when they vanish.
+// The compositor used to make it up per pixel from a few rings of plate taps,
+// and it showed: every ring that crossed the edge of the known region stamped
+// a displaced copy of that edge into the result, so the "empty room" had the
+// player's outline in it several times over.
+//
+// This is the same idea done properly -- the unknown region is filled by
+// DIFFUSING the known wall inward, a few relaxation passes per tick at low
+// resolution, kept from tick to tick so it converges on a smooth surface that
+// meets the real wall with no seam on any side. Alpha is validity: whether
+// anything real has reached this texel yet.
+const FILL_FRAG = /* glsl */`
+precision highp float;
+uniform sampler2D uPlate;
+uniform sampler2D uPrevFill;
+uniform vec2  uTexel;       // one fill texel, in uv
+uniform float uStep;        // stencil radius for this pass, in fill texels
+varying vec2 vUv;
+
+void main() {
+  // The plate, averaged down to this resolution by confidence, so a texel
+  // straddling the edge of the known region reports only its known part.
+  vec3 pc = vec3(0.0); float pa = 0.0;
+  for (int i = 0; i < 4; i++) {
+    vec2 o = vec2(i == 0 || i == 2 ? -0.25 : 0.25, i < 2 ? -0.25 : 0.25) * uTexel;
+    vec4 s = texture2D(uPlate, vUv + o);
+    pc += s.rgb * s.a; pa += s.a;
+  }
+  vec3 known = pa > 1e-3 ? pc / pa : texture2D(uPlate, vUv).rgb;
+  float k = smoothstep(0.15, 0.60, pa * 0.25);
+
+  vec3 sum = vec3(0.0); float w = 0.0;
+  for (int i = 0; i < 8; i++) {
+    float t = float(i) * 0.7853982;
+    vec4 s = texture2D(uPrevFill, vUv + vec2(cos(t), sin(t)) * uTexel * uStep);
+    sum += s.rgb * s.a; w += s.a;
+  }
+  vec3 avg = w > 1e-3 ? sum / w : known;
+  gl_FragColor = vec4(mix(avg, known, k), max(k, min(1.0, w)));
+}`;
+
+// Coarse to fine. The wide passes carry the wall across a silhouette that may
+// be half the frame in a tick or two; the last ones leave it smooth.
+const FILL_STEPS = [16, 8, 4, 2, 1, 1];
+
 export class BackgroundPlate {
   constructor(renderer, width = 640, height = 360) {
     this.renderer = renderer;
@@ -108,7 +174,26 @@ export class BackgroundPlate {
       uMaxN: { value: 12 },
       uDisLo: { value: 0.18 },
       uDisHi: { value: 0.55 },
+      uAspect: { value: width / Math.max(1, height) },
     };
+
+    const fw = 160, fh = Math.max(2, Math.round(fw * height / Math.max(1, width)));
+    this.fillRead = new THREE.WebGLRenderTarget(fw, fh, opts);
+    this.fillWrite = new THREE.WebGLRenderTarget(fw, fh, opts);
+    this.fillUniforms = {
+      uPlate: { value: null },
+      uPrevFill: { value: null },
+      uTexel: { value: new THREE.Vector2(1 / fw, 1 / fh) },
+      uStep: { value: 1 },
+    };
+    this.fillScene = new THREE.Scene();
+    this.fillScene.add(new THREE.Mesh(
+      new THREE.PlaneGeometry(2, 2),
+      new THREE.ShaderMaterial({
+        vertexShader: VERT, fragmentShader: FILL_FRAG, uniforms: this.fillUniforms,
+        depthTest: false, depthWrite: false, transparent: false,
+      }),
+    ));
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -126,6 +211,9 @@ export class BackgroundPlate {
 
   /** The accumulated plate. */
   get texture() { return this.read.texture; }
+
+  /** The room with the unknown regions diffused in. Low resolution, smooth. */
+  get fillTexture() { return this.fillRead.texture; }
 
   get width() { return this.read.width; }
   get height() { return this.read.height; }
@@ -149,11 +237,20 @@ export class BackgroundPlate {
     const prevTarget = this.renderer.getRenderTarget();
     this.renderer.setRenderTarget(this.write);
     this.renderer.render(this.scene, this.camera);
-    this.renderer.setRenderTarget(prevTarget);
 
     // swap so `read` is the frame just written
     const t = this.read; this.read = this.write; this.write = t;
     this.frames++;
+
+    this.fillUniforms.uPlate.value = this.read.texture;
+    for (const step of FILL_STEPS) {
+      this.fillUniforms.uPrevFill.value = this.fillRead.texture;
+      this.fillUniforms.uStep.value = step;
+      this.renderer.setRenderTarget(this.fillWrite);
+      this.renderer.render(this.fillScene, this.camera);
+      const f = this.fillRead; this.fillRead = this.fillWrite; this.fillWrite = f;
+    }
+    this.renderer.setRenderTarget(prevTarget);
   }
 
   /**
@@ -168,7 +265,7 @@ export class BackgroundPlate {
     const prevTarget = this.renderer.getRenderTarget();
     const prevAlpha = this.renderer.getClearAlpha();
     this.renderer.setClearAlpha(0);
-    for (const t of [this.read, this.write]) {
+    for (const t of [this.read, this.write, this.fillRead, this.fillWrite]) {
       this.renderer.setRenderTarget(t);
       this.renderer.clear(true, false, false);
     }
@@ -176,5 +273,7 @@ export class BackgroundPlate {
     this.renderer.setClearAlpha(prevAlpha);
   }
 
-  dispose() { this.read.dispose(); this.write.dispose(); }
+  dispose() {
+    for (const t of [this.read, this.write, this.fillRead, this.fillWrite]) t.dispose();
+  }
 }

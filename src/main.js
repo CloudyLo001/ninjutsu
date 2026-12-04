@@ -139,7 +139,7 @@ async function begin() {
     await app.cv.ensureSegmenter();
     const tex = ensureMaskTexture();
     app.clones.attachMask(tex);
-    app.subst.setMaskTexture(tex);
+    app.subst.setMaskTexture(ensureCoverTexture());
     // From here the segmenter ticks at a low rate all the time, so the
     // background plate is already filled in when the ram seal is made --
     // there is no way to know in advance when that will be.
@@ -294,6 +294,26 @@ function ensureMaskTexture() {
   return t;
 }
 
+/**
+ * The mask the vanish and the background plate use: "has there been a person
+ * here lately", rather than "is there one in this frame".
+ *
+ * The plain mask is smoothed over time so the clones' edges do not crawl, and
+ * that smoothing makes it LATE: a moving arm is out ahead of it for a tick or
+ * two, and a single frame where the segmenter drops a forearm shows straight
+ * through. Both are invisible on a clone and glaring on someone who is meant
+ * to be gone. This one rises instantly from the raw mask and falls slowly, so
+ * it never trails the player and a dropped frame is simply held over.
+ */
+function ensureCoverTexture() {
+  if (app.coverTex) return app.coverTex;
+  const t = new THREE.DataTexture(new Uint8Array(4), 2, 2, THREE.RedFormat);
+  t.minFilter = t.magFilter = THREE.LinearFilter;
+  t.needsUpdate = true;
+  app.coverTex = t;
+  return t;
+}
+
 function uploadMask(mask) {
   if (!mask || mask.version === app.maskVersion) return;
   app.maskVersion = mask.version;
@@ -310,7 +330,17 @@ function uploadMask(mask) {
     fresh = true;
   }
   if (!app.bgSeen || app.bgSeen.length !== n) app.bgSeen = new Uint8Array(n);
+  const ct = ensureCoverTexture();
+  if (!ct.image.data || ct.image.data.length !== n) {
+    ct.dispose();
+    ct.image = { data: new Uint8Array(n), width: mask.width, height: mask.height };
+  }
   const dst = t.image.data, src = mask.data, seen = app.bgSeen, soft = !!mask.soft;
+  const cover = ct.image.data;
+  // How much the held mask lets go per tick. Slower while the player is
+  // hidden (about 0.8 s at 15 Hz): holding too long costs nothing there, since
+  // it only paints the room over the room, and letting go early shows a limb.
+  const release = app.subst?.active ? 20 : 48;
 
   // Measure the person's bounding box in the same pass, for free: the clones
   // are placed from the player's real size and position in frame rather than a
@@ -325,6 +355,8 @@ function uploadMask(mask) {
     for (let x = 0; x < W; x++) {
       const i = row + x;
       let v = soft ? src[i] : (src[i] ? 0 : 255);
+      const held = cover[i] - release;
+      cover[i] = v > held ? v : held;
       if (soft && !fresh) v = dst[i] + ((v - dst[i]) * 0.55 + 0.5 | 0);
       dst[i] = v;
       if (v > 127) {
@@ -338,7 +370,8 @@ function uploadMask(mask) {
   }
   app.bgCoverage = known / n;
   t.needsUpdate = true;
-  app.plate?.update(app.stage.videoTex, t);
+  ct.needsUpdate = true;
+  app.plate?.update(app.stage.videoTex, ct);
   updateCalibHint();
 
   if (x1 > x0 && y1 > y0) {
@@ -469,7 +502,11 @@ function onFrame(frame) {
   // Full rate while something needs a crisp mask; otherwise the low background
   // rate set above, which keeps the plate current.
   const needFast = app.forceClones || app.clones?.active || app.clones?.busy || app.subst?.active;
-  app.cv.setSegmentInterval(needFast ? PROFILE.segInterviewFast : PROFILE.segInterval);
+  // While the player is hidden nothing else may fire, so the hand tracker's
+  // share of the worker is worth less than a mask that is one frame fresher:
+  // every frame of mask lag is a frame a moving limb shows through.
+  const fast = app.subst?.hidden ? 1 : PROFILE.segInterviewFast;
+  app.cv.setSegmentInterval(needFast ? fast : PROFILE.segInterval);
   app.cv.wantSegmentation(true);
 }
 
@@ -616,6 +653,7 @@ window.__rasReset = (...keys) => {
 // throttled (background or non-rendering tab).
 if (new URLSearchParams(location.search).has('mock')) {
   window.__rasStep = async (dt = 16) => { await app.cv?.tickOnce(video); stepFrame(performance.now(), dt / 1000); };
+  window.__app = app;   // so the harness can fire a jutsu without making the sign
 }
 
 // Press C to force the clones on or off. Separates "the sign is not being

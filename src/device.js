@@ -41,3 +41,16 @@ export const PROFILE = IS_MOBILE
       bladeGhosts: 2,
       particles: 70,
     };
+
+// Capture request. Keyed on the pointer alone, not on IS_MOBILE: a narrow
+// desktop window is still a desktop camera, and the window can be made
+// fullscreen after the stream is already open. A phone pays for every extra
+// pixel, so it stays at 720p.
+//
+// Desktop asks for exactly 1080p at 16:9, NOT "as much as possible": asked for
+// 4K, a camera answers with whichever mode has the most pixels, and that is
+// often a 4:3 or sensor-cropped one. Cover-fitted to a widescreen window it
+// loses its top and bottom, which reads as the picture being zoomed in.
+export const CAMERA = coarse
+  ? { width: 1280, height: 720 }
+  : { width: 1920, height: 1080 };

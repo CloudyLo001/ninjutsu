@@ -69,6 +69,7 @@ void main() {
 const VANISH_FRAG = /* glsl */`
 precision highp float;
 uniform sampler2D uPlate;
+uniform sampler2D uFill;     // the plate with its unknown regions diffused in (plate.js)
 uniform sampler2D uMask;
 uniform sampler2D uVideo;
 uniform vec2  uMaskTexel;    // one mask texel, in uv
@@ -147,13 +148,11 @@ void main() {
   float wsum = 0.0, wg = 0.0;
   ring(puv, uv, muv, flipM, vec2(0.06, 0.06 * uAspect), 1.00, true,  sum, wsum, sv, sp, wg);
   ring(puv, uv, muv, flipM, vec2(0.13, 0.13 * uAspect), 0.35, true,  sum, wsum, sv, sp, wg);
-  ring(puv, uv, muv, flipM, vec2(0.24, 0.24 * uAspect), 0.12, false, sum, wsum, sv, sp, wg);
-  ring(puv, uv, muv, flipM, vec2(0.40, 0.40 * uAspect), 0.04, false, sum, wsum, sv, sp, wg);
 
   // Exposure match: how the live frame relates to the plate on the background
   // right next to here, per channel. Clamped, so a genuinely changed room
   // cannot be "matched" into a smear.
-  vec3 gain = wg > 0.05 ? clamp(sv / max(sp, vec3(0.02)), 0.6, 1.6) : vec3(1.0);
+  vec3 gain = wg > 0.05 ? clamp(sv / max(sp, vec3(0.02)), 0.75, 1.35) : vec3(1.0);
 
   // The shadow: live much darker than the (matched) plate says this wall is,
   // where the plate is sure of the wall. Counted as part of the player.
@@ -164,10 +163,32 @@ void main() {
 
   // Dilate a little (the threshold sits low), feather a little: with the edge
   // now on the real silhouette, a wide feather only shows skin through it.
-  float a = smoothstep(0.18, 0.55, m) * uAmount;
+  float a = smoothstep(0.18, 0.55, m);
+
+  // ...and then reach well past it, fading out over a wide, soft band. A tight
+  // edge is a bet that the mask is exactly right, and the frames where it
+  // loses -- a limb that has moved since the mask was made, a strand of hair,
+  // the rim of light on a shoulder -- are the ones that read as a glitch.
+  // Reaching wide costs nothing: where the plate knows the wall it paints the
+  // wall over the wall, and where it does not, the diffused fill meets the
+  // real wall without a seam.
+  float wide = texture2D(uMask, muv).r;
+  for (int i = 0; i < 8; i++) {
+    float t = float(i) * 0.7853982 + 0.39;
+    vec2 d = vec2(cos(t), sin(t) * uAspect * flipM);
+    wide = max(wide, texture2D(uMask, muv + d * 0.012).r);
+    wide = max(wide, texture2D(uMask, muv + d * 0.026).r * 0.8);
+    wide = max(wide, texture2D(uMask, muv + d * 0.042).r * 0.5);
+  }
+  a = max(a, smoothstep(0.10, 0.62, wide));
+
+  a *= uAmount;
   if (a < 0.01) discard;
 
-  vec3 fill = wsum > 0.01 ? sum / wsum : sharp.rgb;
+  // The diffused fill where it has converged; the local rings only as a
+  // stopgap for the first moments after a reset, before anything has.
+  vec4 f = texture2D(uFill, puv);
+  vec3 fill = f.a > 0.5 ? f.rgb : (wsum > 0.01 ? sum / wsum : sharp.rgb);
   // Half-known is known enough: a pixel the plate has a handful of samples for
   // is real background, and the fill is only for what it has never seen.
   vec3 col = mix(fill, sharp.rgb, smoothstep(0.15, 0.60, conf)) * gain;
@@ -291,6 +312,7 @@ export class Substitution {
     // underneath them.
     this.vanishU = {
       uPlate: { value: plate.texture },
+      uFill: { value: plate.fillTexture },
       uMask: { value: null },
       uAmount: { value: 0 },
       uMaskFlipY: { value: 1 },
@@ -480,6 +502,7 @@ export class Substitution {
     else hide = Math.max(0, 1 - (t - T_RETURN) / (T_END - T_RETURN));
     this.vanishU.uAmount.value = hide;
     this.vanishU.uPlate.value = this.plate.texture;
+    this.vanishU.uFill.value = this.plate.fillTexture;
     const mi = this.vanishU.uMask.value?.image;
     if (mi?.width) this.vanishU.uMaskTexel.value.set(1 / mi.width, 1 / mi.height);
     this.vanish.visible = hide > 0.01 && !!this.vanishU.uMask.value;

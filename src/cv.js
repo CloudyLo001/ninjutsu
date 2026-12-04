@@ -13,7 +13,7 @@
 // for up front: the worker imports its own copy.
 let _mp = null;
 const mp = async () => (_mp ||= await import('tasks-vision'));
-import { PROFILE } from './device.js';
+import { PROFILE, CAMERA } from './device.js';
 import { ASSETS } from './assets.js';
 
 // Pinned: the WASM fileset and the JS bundle must come from the same build.
@@ -486,16 +486,26 @@ export async function openCamera(deviceId) {
   const mock = new URLSearchParams(location.search).get('mock');
   if (mock) return mockStreamFromImage(mock === '1' ? ASSETS.mockFrame : mock);
 
+  // The feed fills the window, so 720p was being stretched 2-3x across a
+  // retina display and read as blurry. See CAMERA in device.js for why this
+  // is 1080p and not the camera's largest mode. aspectRatio keeps the browser
+  // from settling on a 4:3 mode of the same width. Inference is unaffected --
+  // it downsamples to PROFILE.cvWidth regardless.
   const constraints = {
     audio: false,
     video: {
-      width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 },
+      width: { ideal: CAMERA.width }, height: { ideal: CAMERA.height },
+      aspectRatio: { ideal: CAMERA.width / CAMERA.height },
+      frameRate: { ideal: 30 },
       facingMode: 'user',
       ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
     },
   };
   try {
-    return await navigator.mediaDevices.getUserMedia(constraints);
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    const got = stream.getVideoTracks()[0]?.getSettings?.() || {};
+    console.info(`[cv] camera mode ${got.width}x${got.height} @ ${Math.round(got.frameRate || 0)} fps`);
+    return stream;
   } catch (err) {
     if (err.name === 'OverconstrainedError') {
       return navigator.mediaDevices.getUserMedia({ video: true, audio: false });
